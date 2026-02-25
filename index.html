@@ -1,0 +1,460 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Document</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        overflow: hidden;
+        background: #0b0f14;
+      }
+      #hud {
+        position: fixed;
+        left: 12px;
+        top: 12px;
+        font-family:
+          ui-sans-serif,
+          system-ui,
+          -apple-system,
+          Segoe UI,
+          Roboto,
+          Arial;
+        color: #e8eef7;
+        font-size: 14px;
+        line-height: 1.4;
+        background: rgba(0, 0, 0, 0.35);
+        padding: 10px 12px;
+        border-radius: 10px;
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        backdrop-filter: blur(6px);
+        max-width: 360px;
+      }
+      #hint {
+        opacity: 0.85;
+        margin-top: 8px;
+        font-size: 12px;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="hud">
+      <div>
+        <b>Рюкзак</b>: куби <span id="invCube">0</span> | піраміди
+        <span id="invPyr">0</span>
+      </div>
+      <div>
+        <b>Здано</b>: куби <span id="delCube">0</span> | піраміди
+        <span id="delPyr">0</span>
+      </div>
+      <div id="hint">
+        WASD — рух, Shift — біг. Підійди до фігури → забереш ресурс. Принеси до
+        відповідної зони.
+      </div>
+    </div>
+
+    <script type="module">
+      import * as THREE from "https://unpkg.com/three@0.160.0/build/three.module.js";
+
+      // -----------------------------
+      // Basic scene
+      // -----------------------------
+      const scene = new THREE.Scene();
+      scene.fog = new THREE.Fog(0x0b0f14, 18, 90);
+
+      const renderer = new THREE.WebGLRenderer({ antialias: true });
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+      document.body.appendChild(renderer.domElement);
+
+      const camera = new THREE.PerspectiveCamera(
+        60,
+        window.innerWidth / window.innerHeight,
+        0.1,
+        100,
+      );
+      // Lights
+      scene.add(new THREE.AmbientLight(0xffffff, 0.45));
+      const dir = new THREE.DirectionalLight(0xffffff, 0.9);
+      dir.position.set(10, 18, 8);
+      scene.add(dir);
+
+      // Ground
+      const ground = new THREE.Mesh(
+        new THREE.PlaneGeometry(80, 80),
+        new THREE.MeshStandardMaterial({
+          color: 0x101925,
+          roughness: 1,
+        }),
+      );
+      ground.rotation.x = -Math.PI / 2;
+      ground.position.y = 0;
+      scene.add(ground);
+
+      // Simple grid helper (optional)
+      const grid = new THREE.GridHelper(80, 80, 0x223044, 0x172233);
+      grid.position.y = 0.01;
+      scene.add(grid);
+
+      // -----------------------------
+      // Player (cylinder)
+      // -----------------------------
+      const player = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.55, 0.55, 1.4, 16),
+        new THREE.MeshStandardMaterial({
+          color: 0x4aa3ff,
+          roughness: 0.5,
+          metalness: 0.1,
+        }),
+      );
+      player.position.set(0, 0.7, 0);
+      scene.add(player);
+
+      // Shadow-ish marker (fake)
+      const shadow = new THREE.Mesh(
+        new THREE.CircleGeometry(0.65, 24),
+        new THREE.MeshStandardMaterial({
+          color: 0x000000,
+          transparent: true,
+          opacity: 0.25,
+        }),
+      );
+      shadow.rotation.x = -Math.PI / 2;
+      shadow.position.y = 0.02;
+      scene.add(shadow);
+
+      // Movement state
+      const keys = new Set();
+      window.addEventListener("keydown", (e) => keys.add(e.code));
+      window.addEventListener("keyup", (e) => keys.delete(e.code));
+
+      const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
+
+      // -----------------------------
+      // Resource deposit zones (rectangles)
+      // -----------------------------
+      // Zone A -> cubes
+      const zoneCube = makeZone(
+        new THREE.Vector3(-3.6, 0.01, 2.6),
+        3.2,
+        2.2,
+        0x0098ff,
+        "CUBES",
+      );
+      // Zone B -> pyramids
+      const zonePyr = makeZone(
+        new THREE.Vector3(3.6, 0.01, 2.6),
+        3.2,
+        2.2,
+        0xffb020,
+        "PYRAMIDS",
+      );
+
+      function makeZone(pos, w, d, color, label) {
+        const zone = new THREE.Mesh(
+          new THREE.PlaneGeometry(w, d),
+          new THREE.MeshStandardMaterial({
+            color,
+            transparent: true,
+            opacity: 0.25,
+            side: THREE.DoubleSide,
+          }),
+        );
+        zone.rotation.x = -Math.PI / 2;
+        zone.position.copy(pos);
+        scene.add(zone);
+
+        // thin border
+        const border = new THREE.LineSegments(
+          new THREE.EdgesGeometry(new THREE.PlaneGeometry(w, d)),
+          new THREE.LineBasicMaterial({
+            color,
+            transparent: true,
+            opacity: 0.65,
+          }),
+        );
+        border.rotation.x = -Math.PI / 2;
+        border.position.copy(pos);
+        scene.add(border);
+
+        return { mesh: zone, w, d, label };
+      }
+
+      // -----------------------------
+      // Scatter resources (cubes & pyramids)
+      // -----------------------------
+      const pickups = []; // { mesh, type: "cube"|"pyr", r }
+      const MAP_HALF = 35;
+
+      // Create N objects
+      spawnPickups(18, 14);
+
+      function spawnPickups(nmCubes, numPyrs) {
+        for (let i = 0; i < nmCubes; i++) pickups.push(makeCubePickup());
+        for (let i = 0; i < numPyrs; i++) pickups.push(makePyramidPickup());
+      }
+
+      function rand(min, max) {
+        return min + Math.random() * (max - min);
+      }
+
+      function randomFreePosition() {
+        // avoid very near the start area (center + zones)
+        for (let tries = 0; tries < 200; tries++) {
+          const x = rand(-MAP_HALF, MAP_HALF);
+          const z = rand(-MAP_HALF, MAP_HALF);
+
+          const tooCloseToStart = x * x + z * z < 7 * 7;
+          if (tooCloseToStart) continue;
+          return new THREE.Vector3(x, 0, z);
+        }
+        return new THREE.Vector3(
+          rand(-MAP_HALF, MAP_HALF),
+          0,
+          rand(-MAP_HALF, MAP_HALF),
+        );
+      }
+
+      function makeCubePickup() {
+        const size = rand(0.7, 2.3);
+        const mesh = new THREE.Mesh(
+          new THREE.BoxGeometry(size, size, size),
+          new THREE.MeshStandardMaterial({
+            color: 0x9ad7ff,
+            roughness: 0.6,
+            metalness: 0.05,
+          }),
+        );
+        const p = randomFreePosition();
+        mesh.position.set(p.x, size / 2, p.z);
+        mesh.userData.spin = rand(-1, 1) * 0.7;
+        scene.add(mesh);
+        return { mesh, type: "cube", r: size * 0.65 };
+      }
+
+      function makePyramidPickup() {
+        const size = rand(0.9, 2.8);
+        // ConeGeometry with 4 radial segments ≈ pyramid
+        const mesh = new THREE.Mesh(
+          new THREE.ConeGeometry(size * 0.55, size, 4),
+          new THREE.MeshStandardMaterial({
+            color: 0xffd08a,
+            roughness: 0.65,
+            metalness: 0.02,
+          }),
+        );
+        const p = randomFreePosition();
+        mesh.position.set(p.x, size / 2, p.z);
+        mesh.userData.spin = rand(-1, 1) * 0.9;
+        scene.add(mesh);
+        return { mesh, type: "pyr", r: size * 0.6 };
+      }
+
+      // -----------------------------
+      // Inventory & delivery counters
+      // -----------------------------
+      const inv = { cube: 0, pyr: 0 };
+      const delivered = { cube: 0, pyr: 0 };
+
+      const invCubeEl = document.getElementById("invCube");
+      const invPyrEl = document.getElementById("invPyr");
+      const delCubeEl = document.getElementById("delCube");
+      const delPyrEl = document.getElementById("delPyr");
+
+      function syncHUD() {
+        invCubeEl.textContent = String(inv.cube);
+        invPyrEl.textContent = String(inv.pyr);
+        delCubeEl.textContent = String(delivered.cube);
+        delPyrEl.textContent = String(delivered.pyr);
+      }
+      syncHUD();
+
+      // -----------------------------
+      // Camera follow (3rd person)
+      // -----------------------------
+      const camOffset = new THREE.Vector3(0, 6.5, 10.5); // behind & up in world, we'll align by player facing
+      const camTargetOffset = new THREE.Vector3(0, 1.0, 0);
+
+      //   // Player facing direction (we'll rotate to movement direction)
+      //   const vel = new THREE.Vector3();
+      //   const moveDir = new THREE.Vector3();
+
+      // -----------------------------
+      // Helpers: distance collision + zone check
+      // -----------------------------
+      function distXZ(a, b) {
+        const dx = a.x - b.x;
+        const dz = a.z - b.z;
+        return Math.hypot(dx, dz);
+      }
+
+      function pointInsideZoneXZ(point, zone) {
+        // zone.mesh is plane centered at zone.mesh.position
+        const px = point.x - zone.mesh.position.x;
+        const pz = point.z - zone.mesh.position.z;
+        return Math.abs(px) <= zone.w / 2 && Math.abs(pz) <= zone.d / 2;
+      }
+
+      // -----------------------------
+      // Main loop
+      // -----------------------------
+      const Y_AXIS = new THREE.Vector3(0, 1, 0);
+      const tmpBehind = new THREE.Vector3();
+      const desiredCamPos = new THREE.Vector3();
+      const camTarget = new THREE.Vector3();
+
+      let camYaw = 0; // yaw камери (орбіта)ц
+      let forwardSpeed = 0; // поточна швидкість вперед/назад (units/sec)
+
+      function wrapAngle(a) {
+        // приводимо кут до [-PI, PI] щоб не накопичувався
+        a = (a + Math.PI) % (Math.PI * 2);
+        if (a < 0) a += Math.PI * 2;
+        return a - Math.PI;
+      }
+
+      const clock = new THREE.Clock();
+
+      function tick() {
+        const dt = Math.min(clock.getDelta(), 0.1);
+
+        // ---------- INPUT ----------
+        const shift = keys.has("ShiftLeft") || keys.has("ShiftRight");
+
+        const w = keys.has("KeyW");
+        const s = keys.has("KeyS");
+        const a = keys.has("KeyA");
+        const d = keys.has("KeyD");
+
+        const throttle = (w ? 1 : 0) + (s ? -1 : 0); // +1 forward, -1 back, 0 none
+        let steer = (a ? 1 : 0) + (d ? -1 : 0); // +1 left, -1 right
+        if (throttle < 0) {
+          steer = (a ? -1 : 0) + (d ? 1 : 0);
+        }
+
+        // ---------- TUNING (human) ----------
+        const maxForward = shift ? 7.0 : 4.5;
+        const maxBack = shift ? 4.0 : 3.0; // назад повільніше — як людина
+
+        const accel = 16.0; // розгін
+        const decel = 20.0; // коли відпустив — зупинка
+        const brake = 26.0; // якщо різко міняєш напрям (W<->S)
+
+        const orbitTurnSpeed = 2.6; // швидкість оберту камери навколо (рад/сек)
+        const playerTurnSpeed = 10.0; // як швидко персонаж вирівнюється під камеру (рад/сек)
+
+        // ---------- CAMERA ORBIT (коли стоїш) + CAMERA STEER (коли рухаєшся) ----------
+        // Ми керуємо camYaw з клавіш A/D завжди, щоб камера могла обертатися.
+        if (steer !== 0) {
+          camYaw = wrapAngle(camYaw + steer * orbitTurnSpeed * dt);
+        }
+
+        // ---------- MOVEMENT: рух завжди по camYaw (щоб не було "їде вбік") ----------
+        let targetSpeed = 0;
+        if (throttle > 0) targetSpeed = maxForward;
+        if (throttle < 0) targetSpeed = -maxBack;
+
+        // вибір "rate": розгін / гальмування / інерція
+        let rate = decel;
+        if (targetSpeed !== 0) {
+          const changingDir =
+            Math.sign(targetSpeed) !== 0 &&
+            Math.sign(forwardSpeed) !== 0 &&
+            Math.sign(targetSpeed) !== Math.sign(forwardSpeed);
+          rate = changingDir ? brake : accel;
+        }
+
+        const diff = targetSpeed - forwardSpeed;
+        const step = rate * dt;
+        if (Math.abs(diff) <= step) forwardSpeed = targetSpeed;
+        else forwardSpeed += Math.sign(diff) * step;
+
+        const moving = Math.abs(forwardSpeed) > 0.02;
+
+        // ---------- PLAYER ROTATION ----------
+        // Коли починаєш рухатись — персонаж повертається в напрямок camYaw
+        // (це прибирає проблему "пішов у сторону старого кадру")
+        if (moving) {
+          const deltaYaw = wrapAngle(camYaw - player.rotation.y);
+          const maxStep = playerTurnSpeed * dt;
+
+          player.rotation.y = wrapAngle(
+            player.rotation.y + Math.max(-maxStep, Math.min(maxStep, deltaYaw)),
+          );
+        }
+
+        // ---------- APPLY MOVEMENT (по напрямку camYaw, не player.rotation.y) ----------
+        if (moving) {
+          const fx = Math.sin(camYaw);
+          const fz = Math.cos(camYaw);
+
+          player.position.x += fx * forwardSpeed * dt;
+          player.position.z += fz * forwardSpeed * dt;
+        }
+
+        // clamp inside map
+        player.position.x = clamp(player.position.x, -MAP_HALF, MAP_HALF);
+        player.position.z = clamp(player.position.z, -MAP_HALF, MAP_HALF);
+
+        // shadow follows
+        shadow.position.x = player.position.x;
+        shadow.position.z = player.position.z;
+
+        // ---------- PICKUPS ----------
+        for (let i = pickups.length - 1; i >= 0; i--) {
+          const it = pickups[i];
+          it.mesh.rotation.y += (it.mesh.userData.spin || 0.3) * dt;
+
+          const d0 = distXZ(player.position, it.mesh.position);
+          if (d0 < 0.75 + it.r) {
+            if (it.type === "cube") inv.cube += 1;
+            else inv.pyr += 1;
+
+            scene.remove(it.mesh);
+            pickups.splice(i, 1);
+            syncHUD();
+          }
+        }
+
+        // ---------- DELIVERY ZONES ----------
+        if (inv.cube > 0 && pointInsideZoneXZ(player.position, zoneCube)) {
+          delivered.cube += inv.cube;
+          inv.cube = 0;
+          syncHUD();
+        }
+        if (inv.pyr > 0 && pointInsideZoneXZ(player.position, zonePyr)) {
+          delivered.pyr += inv.pyr;
+          inv.pyr = 0;
+          syncHUD();
+        }
+
+        // ---------- CAMERA (ЗАВЖДИ ПОЗАДУ ВІД camYaw, навіть коли йдеш назад) ----------
+        // Гарантуємо, що камера "позаду" — беремо відстань як abs і ставимо мінус
+        const backDist = -Math.abs(camOffset.z);
+
+        tmpBehind.set(0, camOffset.y, backDist).applyAxisAngle(Y_AXIS, camYaw);
+
+        desiredCamPos.copy(player.position).add(tmpBehind);
+        camera.position.lerp(desiredCamPos, 1 - Math.pow(0.001, dt));
+
+        camTarget.copy(player.position).add(camTargetOffset);
+        camera.lookAt(camTarget);
+
+        renderer.render(scene, camera);
+        requestAnimationFrame(tick);
+      }
+      tick();
+
+      //  Resize
+      window.addEventListener("resize", () => {
+        camera.aspect = window.innerWidth / window.innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+      });
+    </script>
+  </body>
+</html>
